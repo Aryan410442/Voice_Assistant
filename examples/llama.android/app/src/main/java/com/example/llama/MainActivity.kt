@@ -27,6 +27,11 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.UUID
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.speech.RecognizerIntent
+import androidx.core.app.ActivityCompat
 
 class MainActivity : AppCompatActivity() {
 
@@ -46,6 +51,32 @@ class MainActivity : AppCompatActivity() {
     private val lastAssistantMsg = StringBuilder()
     private val messageAdapter = MessageAdapter(messages)
 
+    private lateinit var micFab: FloatingActionButton
+
+
+    private suspend fun copyModelFromAssets(): File =
+        withContext(Dispatchers.IO) {
+            val modelName = "alarm_assistant-q4_k_m.gguf"
+
+            val modelFile = File(
+                ensureModelsDirectory(),
+                modelName
+            )
+
+            if (!modelFile.exists()) {
+                assets.open(modelName).use { input ->
+                    FileOutputStream(modelFile).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            }
+
+            modelFile
+        }
+
+
+
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -60,24 +91,94 @@ class MainActivity : AppCompatActivity() {
         messagesRv.adapter = messageAdapter
         userInputEt = findViewById(R.id.user_input)
         userActionFab = findViewById(R.id.fab)
+        micFab = findViewById(R.id.micFab)
+
+
+        micFab.setOnClickListener {
+
+            if (
+                ActivityCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+
+                requestPermissions(
+                    arrayOf(
+                        Manifest.permission.RECORD_AUDIO
+                    ),
+                    100
+                )
+
+                return@setOnClickListener
+            }
+
+            val intent = Intent(
+                RecognizerIntent.ACTION_RECOGNIZE_SPEECH
+            )
+
+            intent.putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+
+            speechLauncher.launch(intent)
+        }
 
         // Arm AI Chat initialization
         lifecycleScope.launch(Dispatchers.Default) {
+
             engine = AiChat.getInferenceEngine(applicationContext)
+
+            val modelFile = copyModelFromAssets()
+
+            loadModel(
+                "alarm_assistant-q4_k_m.gguf",
+                modelFile
+            )
+
+            withContext(Dispatchers.Main) {
+                isModelReady = true
+
+                userInputEt.hint = "Ask something..."
+                userInputEt.isEnabled = true
+
+                userActionFab.setImageResource(
+                    R.drawable.outline_send_24
+                )
+
+                ggufTv.text =
+                    "alarm_assistant-q4_k_m.gguf loaded"
+
+                userActionFab.isEnabled = true
+            }
         }
 
         // Upon CTA button tapped
         userActionFab.setOnClickListener {
             if (isModelReady) {
-                // If model is ready, validate input and send to engine
                 handleUserInput()
-            } else {
-                // Otherwise, prompt user to select a GGUF metadata on the device
-                getContent.launch(arrayOf("*/*"))
             }
         }
     }
 
+
+    private val speechLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result ->
+
+            val text =
+                result.data
+                    ?.getStringArrayListExtra(
+                        RecognizerIntent.EXTRA_RESULTS
+                    )
+                    ?.firstOrNull()
+
+            if (text != null) {
+                userInputEt.setText(text)
+            }
+        }
     private val getContent = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -176,7 +277,15 @@ class MainActivity : AppCompatActivity() {
                 messages.add(Message(UUID.randomUUID().toString(), lastAssistantMsg.toString(), false))
 
                 generationJob = lifecycleScope.launch(Dispatchers.Default) {
-                    engine.sendUserPrompt(userMsg)
+                    val prompt = """
+                    Instruction: Extract the intent and entities.
+
+                    Input: $userMsg
+
+                    Output:
+                    """.trimIndent()
+
+                    engine.sendUserPrompt(prompt)
                         .onCompletion {
                             withContext(Dispatchers.Main) {
                                 userInputEt.isEnabled = true
